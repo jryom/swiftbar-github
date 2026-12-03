@@ -18,7 +18,14 @@ set -eu
 for arg in "$@"; do
   case "$arg" in
     user|search/issues|notifications) cat "$FIXTURES/${arg//\//-}.json"; exit 0 ;;
-    notifications/threads/*) printf 'read %s\n' "${arg##*/}" >> "$EVENTS"; exit 0 ;;
+    notifications/threads/*)
+      if [[ " $* " == *' --method PATCH '* ]]; then
+        printf 'read %s\n' "${arg##*/}" >> "$EVENTS"
+      else
+        jq --arg id "${arg##*/}" '.[][] | select(.id == $id)' "$FIXTURES/notifications.json"
+      fi
+      exit 0
+      ;;
   esac
 done
 exit 1
@@ -109,8 +116,7 @@ notifications '[
 ]'
 EXPECTED_ALERTS=1 run
 contains 'Notifications (1)' "$temp/menu"
-contains 'example/repo [mention]: Title with controls | href=https://github.com/example/repo/issues/9' "$temp/menu"
-contains 'href=https://github.com/example/repo/issues/9 refresh=true' "$temp/menu"
+contains 'example/repo [mention]: Title with controls | bash="/plugins/GitHub reviews.3m.sh" param1=open-notification param2=11 terminal=false refresh=true' "$temp/menu"
 contains 'param1=open-notifications terminal=false refresh=true' "$temp/menu"
 contains 'param1=mark-read param2=10,11' "$temp/menu"
 contains '--Pull requests (1)' "$temp/menu"
@@ -119,8 +125,7 @@ contains '--review requested (1)' "$temp/menu"
 run
 [[ ! -s "$EVENTS" ]]
 run open-notifications
-contains 'open -g https://github.com/example/repo/issues/9' "$EVENTS"
-absent 'notify' "$EVENTS"
+diff -u <(printf 'open -g https://github.com/example/repo/issues/9\nread 11\n') "$EVENTS"
 run open-reviews
 contains 'open -g https://github.com/example/repo/pull/6' "$EVENTS"
 absent 'notify' "$EVENTS"
@@ -171,4 +176,23 @@ mv "$temp/search" "$FIXTURES/search-issues.json"
 if bash "$root/plugin.sh" open-reviews > "$temp/menu" 2> "$temp/errors"; then exit 1; fi
 cmp "$temp/previous-reviews" "$SWIFTBAR_PLUGIN_CACHE_PATH/requested-prs"
 absent 'open ' "$EVENTS"
+
+reviews '[]'
+notifications '[
+  {id:"12", updated_at:"today", reason:"subscribed", repository:{full_name:"example/repo", html_url:"https://github.com/example/repo"}, subject:{type:"Release", title:"v1.0.0", url:"https://api.github.com/repos/example/repo/releases/1"}},
+  {id:"11", updated_at:"tomorrow", reason:"mention", repository:{full_name:"example/repo"}, subject:{type:"Issue", title:"Issue 9", url:"https://api.github.com/repos/example/repo/issues/9"}}
+]'
+EXPECTED_ALERTS=1 run
+contains 'example/repo [subscribed]: v1.0.0 | bash="/plugins/GitHub reviews.3m.sh" param1=open-notification param2=12 terminal=false refresh=true' "$temp/menu"
+release_url=https://github.com/example/repo/releases
+run open-notification 12
+diff -u <(printf 'open -g %s\nread 12\n' "$release_url") "$EVENTS"
+run open-notification 11
+diff -u <(printf 'open -g https://github.com/example/repo/issues/9\nread 11\n') "$EVENTS"
+run open-notifications
+diff -u <(printf 'open -g %s\nread 12\nopen -g https://github.com/example/repo/issues/9\nread 11\n' "$release_url") "$EVENTS"
+: > "$EVENTS"
+if FAIL_OPEN=$release_url bash "$root/plugin.sh" open-notification 12 > "$temp/menu" 2> "$temp/errors"; then exit 1; fi
+contains 'Could not open notification.' "$temp/errors"
+absent 'read ' "$EVENTS"
 printf 'plugin tests passed\n'

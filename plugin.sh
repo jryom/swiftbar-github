@@ -37,6 +37,17 @@ save() {
   mv -f "$target.$$" "$target"
 }
 
+mark_read() {
+  gh api --hostname github.com --method PATCH "notifications/threads/$1" --silent 2>/dev/null || fail 'Could not mark notifications as read.'
+}
+
+open_notification() {
+  local url=$1 id=$2
+  [[ "$id" =~ ^[1-9][0-9]*$ ]] || fail 'Invalid notification thread ID.'
+  open -g "$url" 2>/dev/null || fail 'Could not open notification.'
+  mark_read "$id"
+}
+
 case "$argument" in
   toggle-auto-open)
     if [[ -s "$setting" ]]; then : > "$work/setting"; else printf 'enabled\n' > "$work/setting"; fi
@@ -50,12 +61,12 @@ case "$argument" in
       [[ $id =~ ^[1-9][0-9]*$ ]] || fail 'Invalid notification thread ID.'
     done
     for id in "${ids[@]}"; do
-      gh api --hostname github.com --method PATCH "notifications/threads/$id" --silent 2>/dev/null || fail 'Could not mark notifications as read.'
+      mark_read "$id"
     done
     exit 0
     ;;
-  ''|open-reviews|open-notifications) ;;
-  *) fail 'Usage: plugin.sh [open-reviews|open-notifications|mark-read|toggle-auto-open]' ;;
+  ''|open-reviews|open-notifications|open-notification) ;;
+  *) fail 'Usage: plugin.sh [open-reviews|open-notifications|open-notification|mark-read|toggle-auto-open]' ;;
 esac
 
 api() {
@@ -63,12 +74,6 @@ api() {
   shift
   gh api --hostname github.com "$@" > "$output" 2>/dev/null || fail 'GitHub request failed. Check gh auth login, token permissions, and rate limits.'
 }
-
-api "$work/user" user
-login=$(jq -er '.login | select(test("^[a-zA-Z0-9-]+$"))' "$work/user") || fail 'GitHub returned invalid user data.'
-api "$work/search" search/issues --method GET --paginate --slurp -f "q=is:pr is:open archived:false review-requested:$login" -f per_page=100
-jq -e 'length > 0 and all(.[]; .incomplete_results == false and (.total_count | type == "number"))' "$work/search" >/dev/null || fail 'GitHub returned incomplete review search results.'
-jq -e 'all(.[]; .total_count <= 1000)' "$work/search" >/dev/null || fail 'More than 1,000 review requests matched. GitHub search cannot return all of them.'
 
 filters='
 def clean: if type == "string" then gsub("[|\r\n\t]"; " ") else error("Invalid GitHub data") end;
@@ -81,6 +86,20 @@ def web_url:
   else "https://github.com/notifications" end;
 def safe_url: if test("^https://github\\.com/[^|\\s]+$") then . else error("Invalid GitHub URL") end;
 '
+
+if [[ "$argument" == open-notification ]]; then
+  [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || fail 'Invalid notification thread ID.'
+  api "$work/thread" "notifications/threads/$2"
+  url=$(jq -er "$filters"'web_url | safe_url' "$work/thread") || fail 'Could not get notification URL.'
+  open_notification "$url" "$2"
+  exit 0
+fi
+
+api "$work/user" user
+login=$(jq -er '.login | select(test("^[a-zA-Z0-9-]+$"))' "$work/user") || fail 'GitHub returned invalid user data.'
+api "$work/search" search/issues --method GET --paginate --slurp -f "q=is:pr is:open archived:false review-requested:$login" -f per_page=100
+jq -e 'length > 0 and all(.[]; .incomplete_results == false and (.total_count | type == "number"))' "$work/search" >/dev/null || fail 'GitHub returned incomplete review search results.'
+jq -e 'all(.[]; .total_count <= 1000)' "$work/search" >/dev/null || fail 'More than 1,000 review requests matched. GitHub search cannot return all of them.'
 jq "$filters"'
   [.[].items[] | {
     url: (.html_url | safe_url), key: (.html_url | safe_url),
@@ -100,14 +119,16 @@ jq --slurpfile reviews "$work/reviews" "$filters"'
   [$reviews[0][].url] as $urls |
   [ .[] | . + {web: (web_url | safe_url)} |
     select(.reason != "review_requested" or (.web as $url | $urls | index($url) | not)) |
-    {key: (.id + ":" + .updated_at), repository: (.repository.full_name | clean),
+    {id, key: (.id + ":" + .updated_at), repository: (.repository.full_name | clean),
      title: (.subject.title | clean), url: .web, reason: (.reason | clean | gsub("_"; " ")),
      alertTitle: ("GitHub: " + (.reason | clean | gsub("_"; " ")))}
   ]
 ' "$work/unread" > "$work/notifications"
 
 if [[ "$argument" == open-notifications ]]; then
-  while IFS= read -r url; do open -g "$url" 2>/dev/null || fail 'Could not open notification.'; done < <(jq -r '.[].url' "$work/notifications")
+  while IFS=$'\t' read -r id url; do
+    open_notification "$url" "$id"
+  done < <(jq -r '.[] | [.id, .url] | join("\t")' "$work/notifications")
   exit 0
 fi
 
@@ -188,7 +209,9 @@ else
 fi
 printf '%s\n' '---' "Notifications ($notification_count) | color=gray"
 if [[ $notification_count -gt 0 ]]; then
-  jq -r '.[] | "\(.repository) [\(.reason)]: \(.title) | href=\(.url) refresh=true"' "$work/notifications"
+  while IFS=$'\t' read -r id label; do
+    action "$label" true open-notification "$id"
+  done < <(jq -r '.[] | [.id, "\(.repository) [\(.reason)]: \(.title)"] | join("\t")' "$work/notifications")
   action 'Open all notifications' true open-notifications
 else
   printf 'No unread notifications | color=gray\n'
