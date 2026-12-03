@@ -97,18 +97,30 @@ fi
 
 api "$work/user" user
 login=$(jq -er '.login | select(test("^[a-zA-Z0-9-]+$"))' "$work/user") || fail 'GitHub returned invalid user data.'
-api "$work/search" search/issues --method GET --paginate --slurp -f "q=is:pr is:open archived:false review-requested:$login" -f per_page=100
-jq -e 'length > 0 and all(.[]; .incomplete_results == false and (.total_count | type == "number"))' "$work/search" >/dev/null || fail 'GitHub returned incomplete review search results.'
-jq -e 'all(.[]; .total_count <= 1000)' "$work/search" >/dev/null || fail 'More than 1,000 review requests matched. GitHub search cannot return all of them.'
-jq "$filters"'
-  [.[].items[] | {
-    url: (.html_url | safe_url), key: (.html_url | safe_url),
-    repository: (.repository_url | sub("^https://api.github.com/repos/"; "") | clean),
-    title: ("#\(.number) " + (.title | clean)), alertTitle: "Review requested"
-  }] | unique_by(.key)
-' "$work/search" > "$work/reviews"
+review_error='GitHub returned incomplete review search results.'
+for attempt in 1 2; do
+  api "$work/search" search/issues --method GET --paginate --slurp -f "q=is:pr is:open archived:false review-requested:$login" -f per_page=100
+  if jq -e 'length > 0 and all(.[]; .incomplete_results == false and (.total_count | type == "number"))' "$work/search" >/dev/null; then
+    review_error=''
+    break
+  fi
+  [[ "$attempt" != 1 ]] || sleep 1
+done
+if [[ -z "$review_error" ]]; then
+  jq -e 'all(.[]; .total_count <= 1000)' "$work/search" >/dev/null || fail 'More than 1,000 review requests matched. GitHub search cannot return all of them.'
+  jq "$filters"'
+    [.[].items[] | {
+      url: (.html_url | safe_url), key: (.html_url | safe_url),
+      repository: (.repository_url | sub("^https://api.github.com/repos/"; "") | clean),
+      title: ("#\(.number) " + (.title | clean)), alertTitle: "Review requested"
+    }] | unique_by(.key)
+  ' "$work/search" > "$work/reviews"
+else
+  printf '[]\n' > "$work/reviews"
+fi
 
 if [[ "$argument" == open-reviews ]]; then
+  [[ -z "$review_error" ]] || fail "$review_error"
   while IFS= read -r url; do open -g "$url" 2>/dev/null || fail 'Could not open review request.'; done < <(jq -r '.[].url' "$work/reviews")
   exit 0
 fi
@@ -136,7 +148,7 @@ auto_open=Off
 [[ ! -s "$setting" ]] || auto_open=On
 previous_opened=$cache/opened-prs
 [[ -f "$previous_opened" ]] || previous_opened=$cache/requested-prs
-if [[ "$auto_open" == On && -f "$previous_opened" ]]; then
+if [[ -z "$review_error" && "$auto_open" == On && -f "$previous_opened" ]]; then
   cp "$previous_opened" "$work/opened"
   while IFS= read -r url; do
     if ! grep -Fqx -- "$url" "$work/opened"; then
@@ -146,13 +158,11 @@ if [[ "$auto_open" == On && -f "$previous_opened" ]]; then
     fi
   done < <(jq -r '.[].url' "$work/reviews")
 fi
-jq -r '.[].key' "$work/reviews" > "$work/opened"
-save "$cache/opened-prs" "$work/opened"
-
-cat "$work/opened" > "$work/review-urls"
+jq -r '.[].key' "$work/reviews" > "$work/review-urls"
+if [[ -z "$review_error" ]]; then save "$cache/opened-prs" "$work/review-urls"; fi
 [[ ! -f "$cache/requested-prs" ]] || cat "$cache/requested-prs" >> "$work/review-urls"
 jq -Rn '[inputs]' < "$work/review-urls" > "$work/represented-urls"
-jq --slurpfile urls "$work/represented-urls" "$filters"'
+jq -r --slurpfile urls "$work/represented-urls" "$filters"'
   .[] | select(.reason == "review_requested" and (web_url as $url | $urls[0] | index($url))) |
   .id + ":" + .updated_at
 ' "$work/unread" > "$work/represented"
@@ -181,7 +191,7 @@ alerts() {
   save "$file" "$work/current"
 }
 : > "$work/empty"
-alerts "$cache/requested-prs" "$work/reviews" "$work/empty"
+if [[ -z "$review_error" ]]; then alerts "$cache/requested-prs" "$work/reviews" "$work/empty"; fi
 alerts "$cache/inbox-notifications" "$work/notifications" "$work/represented"
 
 action() {
@@ -197,15 +207,21 @@ action() {
 review_count=$(jq length "$work/reviews")
 notification_count=$(jq length "$work/notifications")
 total=$((review_count + notification_count))
+if [[ $total -eq 0 && -n "$review_error" ]]; then fail "$review_error"; fi
 [[ $total -gt 0 ]] || exit 0
 prefix=''
 [[ -z ${SWIFTBAR_GITHUB_DEV:-} ]] || prefix='Dev '
-printf '%s%s | templateImage=%s\n---\nReview requests (%s) | color=gray\n' "$prefix" "$total" "$icon" "$review_count"
-if [[ $review_count -gt 0 ]]; then
-  jq -r '.[] | "\(.repository) \(.title) | href=\(.url) refresh=true"' "$work/reviews"
-  action 'Open all review requests' true open-reviews
+printf '%s%s | templateImage=%s\n---\n' "$prefix" "$total" "$icon"
+if [[ -n "$review_error" ]]; then
+  printf 'Review requests unavailable | color=gray\n%s | color=gray\n' "$review_error"
 else
-  printf 'No reviews requested | color=gray\n'
+  printf 'Review requests (%s) | color=gray\n' "$review_count"
+  if [[ $review_count -gt 0 ]]; then
+    jq -r '.[] | "\(.repository) \(.title) | href=\(.url) refresh=true"' "$work/reviews"
+    action 'Open all review requests' true open-reviews
+  else
+    printf 'No reviews requested | color=gray\n'
+  fi
 fi
 printf '%s\n' '---' "Notifications ($notification_count) | color=gray"
 if [[ $notification_count -gt 0 ]]; then

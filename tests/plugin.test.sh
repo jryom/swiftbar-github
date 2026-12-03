@@ -17,7 +17,16 @@ set -eu
 [[ ${FAIL_API:-} != 1 ]] || { echo 'secret-token' >&2; exit 1; }
 for arg in "$@"; do
   case "$arg" in
-    user|search/issues|notifications) cat "$FIXTURES/${arg//\//-}.json"; exit 0 ;;
+    user|notifications) cat "$FIXTURES/$arg.json"; exit 0 ;;
+    search/issues)
+      if [[ -f "$FIXTURES/incomplete-once" ]]; then
+        rm "$FIXTURES/incomplete-once"
+        jq '.[0].incomplete_results = true' "$FIXTURES/search-issues.json"
+      else
+        cat "$FIXTURES/search-issues.json"
+      fi
+      exit 0
+      ;;
     notifications/threads/*)
       if [[ " $* " == *' --method PATCH '* ]]; then
         printf 'read %s\n' "${arg##*/}" >> "$EVENTS"
@@ -160,10 +169,25 @@ if bash "$root/plugin.sh" open-reviews > "$temp/menu" 2> "$temp/errors"; then ex
 contains 'GitHub request failed.' "$temp/errors"
 absent 'secret-token' "$temp/errors"
 unset FAIL_API
+: > "$FIXTURES/incomplete-once"
+run
+contains 'Review requests (2)' "$temp/menu"
+absent 'incomplete review search results' "$temp/menu"
+cp "$SWIFTBAR_PLUGIN_CACHE_PATH/requested-prs" "$temp/previous-reviews"
+cp "$SWIFTBAR_PLUGIN_CACHE_PATH/opened-prs" "$temp/previous-opened"
 jq '.[0].incomplete_results = true' "$FIXTURES/search-issues.json" > "$temp/search"
 mv "$temp/search" "$FIXTURES/search-issues.json"
 run
+contains 'Review requests unavailable' "$temp/menu"
 contains 'incomplete review search results' "$temp/menu"
+contains 'param1=open-notification param2=11' "$temp/menu"
+absent 'param1=open-reviews' "$temp/menu"
+cmp "$temp/previous-reviews" "$SWIFTBAR_PLUGIN_CACHE_PATH/requested-prs"
+cmp "$temp/previous-opened" "$SWIFTBAR_PLUGIN_CACHE_PATH/opened-prs"
+if bash "$root/plugin.sh" open-reviews > "$temp/menu" 2> "$temp/errors"; then exit 1; fi
+contains 'incomplete review search results' "$temp/errors"
+run open-notifications
+diff -u <(printf 'open -g https://github.com/example/repo/pull/6\nread 10\nopen -g https://github.com/example/repo/issues/9\nread 11\n') "$EVENTS"
 reviews '[6]'
 jq '.[0].total_count = 1001' "$FIXTURES/search-issues.json" > "$temp/search"
 mv "$temp/search" "$FIXTURES/search-issues.json"
